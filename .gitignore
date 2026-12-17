@@ -1,0 +1,14 @@
+.env
+.env.*
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+data/
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+# IDE and editor files
+.vscode/
+.idea/
+*.swp

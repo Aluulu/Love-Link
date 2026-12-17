@@ -1,0 +1,27 @@
+services:
+  lovelink:
+    build: .
+    container_name: lovelink-server
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_PATH: /data/lovelink.sqlite3
+    volumes:
+      - lovelink_data:/data
+    networks:
+      - npm_proxy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+networks:
+  npm_proxy:
+    external: true
+    name: ubuntu_default
+
+volumes:
+  lovelink_data:
+    name: lovelink_data
