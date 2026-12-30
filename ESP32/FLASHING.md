@@ -1,17 +1,59 @@
-# Flashing Love Link FNK0114S v0.5.0
+## 1. Install PlatformIO
 
-## Server first
+On CachyOS / Arch Linux, one convenient route is a Python virtual environment:
 
-The firmware uses the v0.5.0 activity-status frames. Update the server to v0.5.0 before flashing the devices. Existing SQLite data and `.env` are retained; the server creates the `device_statuses` table automatically. Do not remove the Docker data volume.
+```fish
+python -m venv .venv
+source .venv/bin/activate.fish
+pip install platformio
+```
 
-## Device firmware
+Alternatively use the PlatformIO IDE extension in VS Code.
 
-1. Extract the firmware ZIP.
-2. Copy the new `src/main.cpp` into each existing FNK0114S project.
-3. Keep each project's own `include/secrets.h` unchanged.
-4. In each project run `pio run` and then `pio run -t upload --upload-port /dev/ttyUSBx`.
-5. On CachyOS, use `newgrp uucp` in the flashing terminal if serial permissions have not refreshed since login. Check `pio device list` before each upload because ttyUSB numbers can swap.
+## 2. Configure this device
 
-## Status behaviour
+Copy the example secrets file:
 
-Open the message menu and tap **STATUS**. Choose At Work, At Uni, On a Break, or Sleeping. The partner device shifts the mascot eyes left and displays the matching computer, book, coffee or moon illustration and a persistent footer label. Clear Status removes the activity and restores the centred face. The server replays the current status list in the WebSocket `connected` frame after reconnect.
+```fish
+cp include/secrets.example.h include/secrets.h
+```
+
+Edit `include/secrets.h` and set:
+
+- Your Wi-Fi SSID and password.
+- `DEVICE_ID` to `device_001` for your board (or `device_002` for your boyfriend's).
+- `PARTNER_DEVICE_ID` to the other device ID.
+- `DEVICE_TOKEN` to the matching token already configured in the server's `DEVICE_TOKENS_JSON`.
+
+Do not use the same token for both boards. Do not commit `include/secrets.h`.
+
+## 3. Build and flash
+
+Connect the board over USB-C. Check which serial device appears:
+
+```fish
+pio device list
+```
+
+Build:
+
+```fish
+pio run
+```
+
+Upload:
+
+```fish
+pio run -t upload
+```
+
+Upload to specific port
+```fish
+pio run -t upload --upload-port /dev/ttyUSB0
+```
+
+Serial monitor:
+
+```fish
+pio device monitor -b 115200
+```
