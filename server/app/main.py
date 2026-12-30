@@ -19,7 +19,7 @@ from uuid import UUID, uuid4
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 load_dotenv()
 
@@ -31,6 +31,7 @@ logging.basicConfig(
 logger = logging.getLogger("lovelink")
 
 DEVICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+ALLOWED_DEVICE_STATUSES = {"work", "university", "break", "sleeping"}
 
 
 def positive_int_setting(name: str, default: int) -> int:
@@ -143,9 +144,15 @@ class MessageStore:
                     ON messages(recipient_id, delivered_at, sent_at);
                 CREATE INDEX IF NOT EXISTS idx_messages_conversation
                     ON messages(sender_id, recipient_id, sent_at);
+
+                CREATE TABLE IF NOT EXISTS device_statuses (
+                    device_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
-            connection.execute("PRAGMA user_version = 1")
+            connection.execute("PRAGMA user_version = 2")
 
     @staticmethod
     def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -288,6 +295,38 @@ class MessageStore:
             # Return chronological order for easier rendering in a conversation UI.
             return [self._row_to_dict(row) for row in reversed(rows)]
 
+    def set_device_status(self, device_id: str, status: str | None) -> dict[str, Any] | None:
+        """Persist a device activity. None clears the current status."""
+        with self._connection() as connection:
+            if status is None:
+                connection.execute(
+                    "DELETE FROM device_statuses WHERE device_id = ?", (device_id,)
+                )
+                return None
+            updated_at = utc_now()
+            connection.execute(
+                """
+                INSERT INTO device_statuses (device_id, status, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(device_id) DO UPDATE SET
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (device_id, status, updated_at),
+            )
+            row = connection.execute(
+                "SELECT device_id, status, updated_at FROM device_statuses WHERE device_id = ?",
+                (device_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def all_device_statuses(self) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT device_id, status, updated_at FROM device_statuses ORDER BY device_id"
+            ).fetchall()
+            return [dict(row) for row in rows]
+
     def healthcheck(self) -> bool:
         with self._connection() as connection:
             connection.execute("SELECT 1").fetchone()
@@ -411,6 +450,24 @@ class ConnectionManager:
             logger.info("device_socket_send_failed device_id=%s", recipient_id)
             await self.notify_presence(recipient_id, False)
 
+    async def broadcast_except(self, sender_id: str, payload: dict[str, Any]) -> None:
+        async with self.lock:
+            recipients = [
+                (device_id, connection.websocket)
+                for device_id, connection in self.active.items()
+                if device_id != sender_id
+            ]
+        failed: list[tuple[str, WebSocket]] = []
+        for recipient_id, websocket in recipients:
+            try:
+                await websocket.send_json(payload)
+            except Exception:
+                if await self.disconnect(recipient_id, websocket):
+                    failed.append((recipient_id, websocket))
+        for recipient_id, _ in failed:
+            logger.info("device_socket_send_failed device_id=%s", recipient_id)
+            await self.notify_presence(recipient_id, False)
+
 
 manager = ConnectionManager()
 
@@ -460,6 +517,26 @@ async def notify_sender_of_status(message: dict[str, Any], status: str) -> None:
     )
 
 
+async def persist_and_broadcast_status(device_id: str, raw_status: Any) -> dict[str, Any]:
+    """Persist a validated status, acknowledge its owner and notify peers."""
+    if raw_status is None or raw_status == "clear":
+        status = None
+    elif isinstance(raw_status, str) and raw_status in ALLOWED_DEVICE_STATUSES:
+        status = raw_status
+    else:
+        raise ValueError("Unsupported status. Choose work, university, break, sleeping or clear.")
+
+    record = await asyncio.to_thread(store.set_device_status, device_id, status)
+    payload = {
+        "type": "status_update",
+        "device_id": device_id,
+        "status": record["status"] if record else None,
+        "updated_at": record["updated_at"] if record else utc_now(),
+    }
+    await manager.broadcast_except(device_id, payload)
+    return payload
+
+
 async def heartbeat_monitor() -> None:
     while True:
         await asyncio.sleep(HEARTBEAT_CHECK_INTERVAL_SECONDS)
@@ -499,7 +576,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(
     title="Love Link",
     description="A small private messaging server for two ESP32 devices.",
-    version="0.3.0",
+    version="0.5.0",
     lifespan=lifespan,
 )
 
@@ -557,12 +634,10 @@ async def presence(authorization: str | None = Header(default=None)) -> dict[str
     }
 
 
-@app.post("/api/v1/messages")
-async def send_message(
-    body: SendMessageRequest,
-    authorization: str | None = Header(default=None),
-) -> dict[str, Any]:
-    sender_id = authenticate_token(bearer_token(authorization))
+async def persist_message_submission(
+    sender_id: str, body: SendMessageRequest
+) -> tuple[dict[str, Any], bool]:
+    """Validate routing and durably store a message before acknowledging it."""
     if body.recipient_id not in DEVICE_TOKENS:
         raise HTTPException(status_code=404, detail="Unknown recipient device")
     if body.recipient_id == sender_id:
@@ -595,16 +670,20 @@ async def send_message(
             sender_id,
             body.recipient_id,
         )
+    return message, inserted
 
-    # Retry an unacknowledged message if the recipient is now connected. Clients
-    # must de-duplicate by message_id because delivery is intentionally at-least-once.
+
+async def message_submission_result(
+    message: dict[str, Any], inserted: bool, *, dispatch: bool
+) -> dict[str, Any]:
+    """Build the same acceptance payload for HTTP and WebSocket submissions."""
     sent_to_connection = False
-    if message["delivered_at"] is None:
+    if dispatch and message["delivered_at"] is None:
         sent_to_connection = await dispatch_message(message)
 
     current = await asyncio.to_thread(store.get_message, message["message_id"])
     assert current is not None
-    if current["status"] == "delivered" or current["status"] == "read":
+    if current["status"] in {"delivered", "read"}:
         status = current["status"]
     elif sent_to_connection:
         status = "sent_to_connection"
@@ -614,20 +693,30 @@ async def send_message(
     logger.info(
         "message_submission message_id=%s sender_id=%s recipient_id=%s status=%s inserted=%s",
         message["message_id"],
-        sender_id,
-        body.recipient_id,
+        message["sender_id"],
+        message["recipient_id"],
         status,
         inserted,
     )
     return {
-        "message_id": message["message_id"],
-        "client_message_id": message["client_message_id"],
-        "recipient_id": body.recipient_id,
+        "message_id": current["message_id"],
+        "client_message_id": current["client_message_id"],
+        "recipient_id": current["recipient_id"],
         "status": status,
         "created": inserted,
         "delivery_acknowledged": current["delivered_at"] is not None,
         "read": current["read_at"] is not None,
     }
+
+
+@app.post("/api/v1/messages")
+async def send_message(
+    body: SendMessageRequest,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    sender_id = authenticate_token(bearer_token(authorization))
+    message, inserted = await persist_message_submission(sender_id, body)
+    return await message_submission_result(message, inserted, dispatch=True)
 
 
 @app.get("/api/v1/messages/pending")
@@ -716,12 +805,14 @@ async def device_websocket(websocket: WebSocket, device_id: str) -> None:
 
         connected = True
         online_devices = await manager.online_devices()
+        statuses = await asyncio.to_thread(store.all_device_statuses)
         logger.info("device_connected device_id=%s", device_id)
         await websocket.send_json(
             {
                 "type": "connected",
                 "device_id": device_id,
                 "online_devices": online_devices,
+                "statuses": statuses,
                 "heartbeat_interval_seconds": HEARTBEAT_INTERVAL_SECONDS,
                 "heartbeat_timeout_seconds": HEARTBEAT_TIMEOUT_SECONDS,
             }
@@ -744,6 +835,69 @@ async def device_websocket(websocket: WebSocket, device_id: str) -> None:
             if frame_type in {"heartbeat", "ping"}:
                 await websocket.send_json(
                     {"type": "pong", "server_time": utc_now()}
+                )
+            elif frame_type == "send_message":
+                client_message_id = str(frame.get("client_message_id", ""))
+                try:
+                    body = SendMessageRequest(
+                        recipient_id=frame.get("recipient_id", ""),
+                        content=frame.get("content", ""),
+                        client_message_id=frame.get("client_message_id", ""),
+                    )
+                except ValidationError:
+                    await websocket.send_json(
+                        {
+                            "type": "message_rejected",
+                            "client_message_id": client_message_id,
+                            "status_code": 422,
+                            "detail": "Invalid message payload",
+                        }
+                    )
+                    continue
+
+                try:
+                    message, inserted = await persist_message_submission(device_id, body)
+                except HTTPException as exc:
+                    await websocket.send_json(
+                        {
+                            "type": "message_rejected",
+                            "client_message_id": client_message_id,
+                            "status_code": exc.status_code,
+                            "detail": str(exc.detail),
+                        }
+                    )
+                    continue
+
+                # Tell the sender only after SQLite has committed the row. The
+                # device can now safely clear its durable outbox. Dispatch then
+                # happens over the recipient's existing socket; a crash between
+                # these steps is recovered by dispatch_pending on reconnect.
+                accepted = await message_submission_result(message, inserted, dispatch=False)
+                try:
+                    await websocket.send_json({"type": "message_accepted", **accepted})
+                finally:
+                    if message["delivered_at"] is None:
+                        await dispatch_message(message)
+            elif frame_type == "set_status":
+                if "status" not in frame:
+                    await websocket.send_json(
+                        {"type": "status_rejected", "detail": "Missing status field"}
+                    )
+                    continue
+                try:
+                    status_payload = await persist_and_broadcast_status(
+                        device_id, frame.get("status")
+                    )
+                except ValueError as exc:
+                    await websocket.send_json(
+                        {"type": "status_rejected", "detail": str(exc)}
+                    )
+                    continue
+                await websocket.send_json({**status_payload, "type": "status_accepted"})
+                logger.info(
+                    "device_status_updated device_id=%s status=%s",
+                    device_id,
+                    status_payload["status"] or "clear",
                 )
             elif frame_type == "ack":
                 message_id = str(frame.get("message_id", ""))

@@ -1,4 +1,4 @@
-# Love Link — server v0.3.0 (SQLite message persistence)
+# Love Link — server v0.4.0 (WebSocket message submission)
 
 Love Link is a small private messaging service for two ESP32 devices. This version adds durable message storage, offline queuing, delivery/read receipts and an idempotent send API while retaining the existing heartbeat/presence system.
 
@@ -14,9 +14,9 @@ There is still no MQTT, Redis or separate message broker.
 
 ## Message lifecycle
 
-1. A sender posts a message over HTTPS, including a client-generated `client_message_id` UUID.
-2. The server commits the message to SQLite before attempting delivery.
-3. If the recipient is connected, the server pushes it over that recipient's WebSocket. Otherwise, it remains queued.
+1. A device sends a `send_message` frame over its existing authenticated WebSocket, including a client-generated `client_message_id` UUID. Non-device tools may continue using the HTTPS endpoint.
+2. The server commits the message to SQLite before returning `message_accepted` to the sender.
+3. After acceptance, the server pushes it over the recipient's WebSocket if connected. Otherwise, it remains queued.
 4. The recipient sends an `ack` only after its application has accepted the message. The server records `delivered_at` and notifies the sender.
 5. When the recipient actually displays/opens the message, its application can send `read`. The server records `read_at` and notifies the sender.
 6. Every device connection triggers a scan for messages that have not received a delivery ACK. These are pushed again (up to 500 pending messages per connection attempt).
@@ -66,7 +66,7 @@ Keep `.env` private and out of source control.
 
 The new Compose file adds a named volume called `lovelink_data` mounted at `/data`. This is where `/data/lovelink.sqlite3` lives. Docker preserves named volumes when containers are recreated or updated.
 
-From `~/love-link-server`, after copying/extracting the v0.3.0 project files over the existing project:
+From `~/love-link-server`, after copying/extracting the v0.4.0 project files over the existing project:
 
 ```bash
 # Keep your existing .env; it is not part of the archive.
@@ -200,6 +200,38 @@ python scripts/mark_read.py MESSAGE_UUID \
 
 The sender receives a `delivery_update` with `status: read` if it is currently connected.
 
+## WebSocket message submission (v0.4.0)
+
+A device may submit a message over the authenticated WebSocket without creating a new HTTPS connection:
+
+```json
+{
+  "type": "send_message",
+  "recipient_id": "device_002",
+  "content": "I miss you ❤️",
+  "client_message_id": "CLIENT_GENERATED_UUID"
+}
+```
+
+The server validates the payload and routing, commits the message to SQLite, then replies to the sender with `message_accepted`:
+
+```json
+{
+  "type": "message_accepted",
+  "message_id": "SERVER_GENERATED_UUID",
+  "client_message_id": "CLIENT_GENERATED_UUID",
+  "recipient_id": "device_002",
+  "status": "queued",
+  "created": true,
+  "delivery_acknowledged": false,
+  "read": false
+}
+```
+
+`message_accepted` means durable server acceptance, not recipient delivery. Delivery still requires the recipient's `ack` frame. Invalid content, unknown recipients, self-messaging, or an idempotency conflict returns `message_rejected` with `client_message_id`, `status_code`, and `detail`. On timeout or reconnect, the device retries the same `client_message_id`. The server persists before acknowledging, so a crash after the acceptance can be recovered by the recipient's reconnect/pending-message dispatch.
+
+The HTTP `POST /api/v1/messages` endpoint is unchanged and remains available to the Python CLI scripts.
+
 ## API summary
 
 All endpoints except `/healthz` require `Authorization: Bearer DEVICE_TOKEN`.
@@ -280,3 +312,12 @@ Store backups somewhere private; they contain message contents and conversation 
 - Messages are stored in plaintext in SQLite. Device-to-server traffic should always use HTTPS/WSS through NPM, and the host/volume/backups should be access-controlled. Database encryption at rest is not included.
 - `read` means the client application has chosen to mark the message read; the server cannot independently know whether a human has seen it.
 - A sender receives live delivery/read updates only while it has an active WebSocket connection. The status remains persisted in history and can be retrieved later.
+
+## Protocol and ESP32 client documentation
+
+- [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — Love Link Protocol 1.1, aligned with server v0.4.0.
+- [`docs/DEVICE-IMPLEMENTATION-CHECKLIST.md`](docs/DEVICE-IMPLEMENTATION-CHECKLIST.md) — ESP32 firmware implementation checklist.
+
+## Device activity statuses (v0.5.0)
+
+Authenticated WebSocket clients may set a persistent activity using `{"type":"set_status","status":"work"}`. Supported values are `work`, `university`, `break`, `sleeping`, and `clear`. The server stores the latest value per device in SQLite. The sender receives `status_accepted`; other connected devices receive `status_update`. Every authenticated connection receives the current status list in its initial `connected` frame, so a device that was offline catches up without polling. Statuses remain active until explicitly changed or cleared.

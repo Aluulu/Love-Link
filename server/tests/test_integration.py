@@ -97,6 +97,59 @@ def test_offline_queue_delivery_receipts_and_idempotency(tmp_path, monkeypatch):
                 assert read_update["type"] == "delivery_update"
                 assert read_update["status"] == "read"
 
+                # Online send over the sender's already-authenticated WebSocket.
+                ws_client_id = "3c1f6e12-0b6e-4f8d-8c5a-25f13c3a7110"
+                ws_1.send_json(
+                    {
+                        "type": "send_message",
+                        "recipient_id": "device_002",
+                        "content": "Hello over the existing WebSocket",
+                        "client_message_id": ws_client_id,
+                    }
+                )
+                ws_accepted = ws_1.receive_json()
+                assert ws_accepted["type"] == "message_accepted"
+                assert ws_accepted["client_message_id"] == ws_client_id
+                assert ws_accepted["created"] is True
+                ws_message_id = ws_accepted["message_id"]
+
+                ws_received = ws_2.receive_json()
+                assert ws_received["type"] == "message"
+                assert ws_received["message_id"] == ws_message_id
+                assert ws_received["content"] == "Hello over the existing WebSocket"
+                ws_2.send_json({"type": "ack", "message_id": ws_message_id})
+                ws_delivered_update = ws_1.receive_json()
+                assert ws_delivered_update["type"] == "delivery_update"
+                assert ws_delivered_update["message_id"] == ws_message_id
+                assert ws_delivered_update["status"] == "delivered"
+
+                # Duplicate WS submissions reuse the same stored message and do not redeliver.
+                ws_1.send_json(
+                    {
+                        "type": "send_message",
+                        "recipient_id": "device_002",
+                        "content": "Hello over the existing WebSocket",
+                        "client_message_id": ws_client_id,
+                    }
+                )
+                ws_duplicate = ws_1.receive_json()
+                assert ws_duplicate["type"] == "message_accepted"
+                assert ws_duplicate["message_id"] == ws_message_id
+                assert ws_duplicate["created"] is False
+
+                # Reusing a client ID for different content is rejected over WebSocket.
+                ws_1.send_json(
+                    {
+                        "type": "send_message",
+                        "recipient_id": "device_002",
+                        "content": "This content is different",
+                        "client_message_id": ws_client_id,
+                    }
+                )
+                ws_rejected = ws_1.receive_json()
+                assert ws_rejected["type"] == "message_rejected"
+                assert ws_rejected["status_code"] == 409
+
                 # Online send: the REST API persists first, then pushes immediately.
                 live_client_id = "a6eac055-96d2-42d4-a13b-c53b8aaf0db7"
                 live_send = client.post(
@@ -143,7 +196,44 @@ def test_offline_queue_delivery_receipts_and_idempotency(tmp_path, monkeypatch):
                 assert stored["delivered_at"] is not None
                 assert stored["read_at"] is not None
 
-            # Recipient has disconnected. Another message should queue.
+            # Consume the presence update caused by device_002 disconnecting.
+            offline_presence = ws_1.receive_json()
+            assert offline_presence["type"] == "presence"
+            assert offline_presence["device_id"] == "device_002"
+            assert offline_presence["online"] is False
+
+            # WebSocket-originated send is durably queued while recipient is offline.
+            offline_ws_client_id = "4be8c3f2-3f0e-4c82-b58d-8b6ed5a9d006"
+            ws_1.send_json(
+                {
+                    "type": "send_message",
+                    "recipient_id": "device_002",
+                    "content": "Queued over WebSocket while you're away",
+                    "client_message_id": offline_ws_client_id,
+                }
+            )
+            offline_ws_accepted = ws_1.receive_json()
+            assert offline_ws_accepted["type"] == "message_accepted"
+            assert offline_ws_accepted["status"] == "queued"
+            offline_ws_message_id = offline_ws_accepted["message_id"]
+
+            # Reconnecting the recipient dispatches the WebSocket-queued message.
+            with client.websocket_connect("/ws/device_002") as ws_2_reconnected:
+                ws_2_reconnected.send_json({"type": "authenticate", "token": token_2})
+                assert ws_2_reconnected.receive_json()["type"] == "connected"
+                offline_ws_received = ws_2_reconnected.receive_json()
+                assert offline_ws_received["type"] == "message"
+                assert offline_ws_received["message_id"] == offline_ws_message_id
+                reconnect_presence = ws_1.receive_json()
+                assert reconnect_presence["type"] == "presence"
+                assert reconnect_presence["online"] is True
+                ws_2_reconnected.send_json({"type": "ack", "message_id": offline_ws_message_id})
+                offline_ws_delivery = ws_1.receive_json()
+                assert offline_ws_delivery["type"] == "delivery_update"
+                assert offline_ws_delivery["message_id"] == offline_ws_message_id
+                assert offline_ws_delivery["status"] == "delivered"
+
+            # Recipient has disconnected. Another message sent via REST should queue too.
             second = client.post(
                 "/api/v1/messages",
                 headers=auth_1,
@@ -194,3 +284,78 @@ def test_offline_queue_delivery_receipts_and_idempotency(tmp_path, monkeypatch):
     persisted = reopened_store.history("device_001")
     assert any(item["message_id"] == message_id and item["status"] == "read" for item in persisted)
     assert any(item["message_id"] == second_id and item["status"] == "delivered" for item in persisted)
+
+
+def test_persistent_activity_status_live_broadcast_clear_and_reconnect(tmp_path, monkeypatch):
+    token_1 = "device-001-status-test-" + "c" * 40
+    token_2 = "device-002-status-test-" + "d" * 40
+    database_path = str(tmp_path / "lovelink-status-test.sqlite3")
+    monkeypatch.setenv(
+        "DEVICE_TOKENS_JSON",
+        json.dumps({"device_001": token_1, "device_002": token_2}),
+    )
+    monkeypatch.setenv("DATABASE_PATH", database_path)
+    monkeypatch.setenv("HEARTBEAT_INTERVAL_SECONDS", "2")
+    monkeypatch.setenv("HEARTBEAT_TIMEOUT_SECONDS", "8")
+    monkeypatch.setenv("HEARTBEAT_CHECK_INTERVAL_SECONDS", "1")
+
+    from app import main
+
+    importlib.reload(main)
+
+    with TestClient(main.app) as client:
+        with client.websocket_connect("/ws/device_001") as ws_1:
+            ws_1.send_json({"type": "authenticate", "token": token_1})
+            assert ws_1.receive_json()["type"] == "connected"
+
+            with client.websocket_connect("/ws/device_002") as ws_2:
+                ws_2.send_json({"type": "authenticate", "token": token_2})
+                assert ws_2.receive_json()["type"] == "connected"
+                assert ws_1.receive_json()["type"] == "presence"
+
+                ws_1.send_json({"type": "set_status", "status": "work"})
+                accepted = ws_1.receive_json()
+                assert accepted["type"] == "status_accepted"
+                assert accepted["device_id"] == "device_001"
+                assert accepted["status"] == "work"
+
+                update = ws_2.receive_json()
+                assert update["type"] == "status_update"
+                assert update["device_id"] == "device_001"
+                assert update["status"] == "work"
+
+                # Invalid statuses must not replace the last valid status.
+                ws_1.send_json({"type": "set_status", "status": "on_the_moon"})
+                rejected = ws_1.receive_json()
+                assert rejected["type"] == "status_rejected"
+
+            assert ws_1.receive_json()["type"] == "presence"
+
+            # Update while the partner is offline; the value is still durable.
+            ws_1.send_json({"type": "set_status", "status": "university"})
+            accepted = ws_1.receive_json()
+            assert accepted["type"] == "status_accepted"
+            assert accepted["status"] == "university"
+            persisted_status = main.MessageStore(database_path).all_device_statuses()
+            assert len(persisted_status) == 1
+            assert persisted_status[0]["status"] == "university"
+
+            with client.websocket_connect("/ws/device_002") as ws_2_reconnected:
+                ws_2_reconnected.send_json({"type": "authenticate", "token": token_2})
+                snapshot = ws_2_reconnected.receive_json()
+                assert snapshot["type"] == "connected"
+                assert snapshot["statuses"][0]["device_id"] == "device_001"
+                assert snapshot["statuses"][0]["status"] == "university"
+                assert ws_1.receive_json()["type"] == "presence"
+
+                ws_1.send_json({"type": "set_status", "status": "clear"})
+                clear_accepted = ws_1.receive_json()
+                assert clear_accepted["type"] == "status_accepted"
+                assert clear_accepted["status"] is None
+                clear_update = ws_2_reconnected.receive_json()
+                assert clear_update["type"] == "status_update"
+                assert clear_update["status"] is None
+
+        reopened = main.MessageStore(database_path)
+        reopened.initialize()
+        assert reopened.all_device_statuses() == []
